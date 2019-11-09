@@ -1,8 +1,9 @@
 use lettre::{
-    smtp::{authentication, ConnectionReuseParameters},
-    SmtpClient, Transport,
+    smtp::{authentication, ClientSecurity, ConnectionReuseParameters},
+    ClientTlsParameters, SmtpClient, SmtpTransport, Transport,
 };
 use lettre_email::Email;
+use native_tls::TlsConnector;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -12,35 +13,49 @@ macro_rules! unwrap_or_exit {
     ($expression:expr, $fail_msg:expr) => {
         match $expression {
             Ok(x) => x,
-            Err(_) => {
-                eprintln!($fail_msg);
+            Err(err) => {
+                eprintln!("{}: {}", $fail_msg, err);
                 std::process::exit(1)
             }
         }
     };
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+/// The wichtel configuration.
+///
+/// Combines information about the SMTP server to connect to as well as some
+/// informations about the sender and the subject of the generated mails
+#[derive(Serialize, Deserialize, Debug, Clone)]
 struct Configuration {
+    /// Name of the sender
     name: String,
-    mail: String,
-    subject: String,
-    domain: String,
+    /// email address of the sender
+    email: String,
+    /// subject for the generated mail addresses
+    subject: Option<String>,
+    /// SMTP server domain name
+    server: String,
+    /// SMTP port to connect to
+    port: u16,
+    /// SMTP server user name
     #[serde(rename = "userName")]
-    user_name: String,
-    password: String,
-    #[serde(rename = "smtpUtf8")]
-    smtp_utf8: bool,
+    user_name: Option<String>,
+    /// SMTP server password
+    password: Option<String>,
+    /// SMTP server authentication mechanism
     #[serde(rename = "authenticationMechanism")]
     authentication_mechanism: ConfigAuthenticationMechanism,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 enum ConfigAuthenticationMechanism {
+    /// use only for outlook
     #[serde(rename = "login")]
     Login,
+    /// plain authentication mechanism
     #[serde(rename = "plain")]
     Plain,
+    /// authenticate with XOAuth2
     #[serde(rename = "xoauth2")]
     Xoauth2,
 }
@@ -56,21 +71,29 @@ impl Into<authentication::Mechanism> for ConfigAuthenticationMechanism {
     }
 }
 
+/// Members of the "Julklapp"
 #[derive(Serialize, Deserialize, Debug)]
 struct Members {
     members: Vec<Member>,
 }
 
+/// Member of the "Julklapp"
 #[derive(Serialize, Deserialize, Debug)]
 struct Member {
+    /// First name of the member
     #[serde(rename = "firstName")]
     first_name: String,
+    /// Last name of the member
     #[serde(rename = "lastName")]
     last_name: String,
+    /// Family name - arbitrary name to group the members.
+    /// Members with the same family will not be matched with each other.
     family: String,
-    mail: String,
+    /// Email address of the member
+    email: String,
 }
 
+/// Load configuration from config.json
 fn load_config() -> Configuration {
     let config = unwrap_or_exit!(File::open("config.json"), "Could not open config.json");
     let config = unwrap_or_exit!(
@@ -80,6 +103,7 @@ fn load_config() -> Configuration {
     config
 }
 
+/// Load member list from members.json
 fn load_members() -> Members {
     let members = unwrap_or_exit!(File::open("members.json"), "Could not open members.json");
     let members = unwrap_or_exit!(
@@ -89,6 +113,7 @@ fn load_members() -> Members {
     members
 }
 
+/// Load email text template from template.txt
 fn load_template() -> String {
     let mut template = unwrap_or_exit!(File::open("template.txt"), "Could not open template.txt");
     let mut buffer = String::new();
@@ -99,6 +124,8 @@ fn load_template() -> String {
     buffer
 }
 
+/// Validates if the calculated schedule meets all requirements.
+/// * A wichtel and the according partner should not have the same "family"
 fn meets_requirements<'a, I>(schedule: I) -> bool
 where
     I: Iterator<Item = (&'a Member, &'a Member)>,
@@ -111,6 +138,7 @@ where
     true
 }
 
+/// Calculated random schedules until a schedule meets all requirements
 fn calculate_wichtel_schedule(member: &[Member]) -> Vec<(&Member, &Member)> {
     let mut rng = rand::thread_rng();
 
@@ -131,6 +159,7 @@ fn calculate_wichtel_schedule(member: &[Member]) -> Vec<(&Member, &Member)> {
     std::process::exit(1);
 }
 
+/// replace "sender", "receiver" and "partner" in the email template text
 fn get_mail_from_template(
     wichtel: &Member,
     partner: &Member,
@@ -144,19 +173,67 @@ fn get_mail_from_template(
     text
 }
 
+/// request a input from stdin
+fn request_input(requested: &str) -> String {
+    loop {
+        print!("Enter {}: ", requested);
+        std::io::stdout().flush().unwrap();
+        let mut buffer = String::new();
+        if std::io::stdin().read_line(&mut buffer).is_err() {
+            continue;
+        }
+        if let Some('\n') = buffer.chars().next_back() {
+            buffer.pop();
+        }
+        if let Some('\r') = buffer.chars().next_back() {
+            buffer.pop();
+        }
+        break buffer;
+    }
+}
+
+/// request a password from stdin
+fn request_password() -> String {
+    loop {
+        if let Ok(password) = rpassword::read_password_from_tty(Some("Enter password: ")) {
+            break password;
+        }
+    }
+}
+
+/// creates the configuration for the SMTP connection
+fn create_smtp_transporter(config: &Configuration) -> SmtpTransport {
+    let user_name = config
+        .user_name
+        .clone()
+        .unwrap_or_else(|| request_input("user name"));
+    let password = config
+        .password
+        .clone()
+        .unwrap_or_else(|| request_password());
+
+    // TLS is according to SmtpClient::new_simple but with custom port
+    let tls_connector = TlsConnector::builder()
+        .min_protocol_version(Some(lettre::smtp::client::net::DEFAULT_TLS_PROTOCOLS[0]))
+        .build()
+        .expect("Failed to create TLS connector");
+    let tls_params = ClientTlsParameters::new(config.server.clone(), tls_connector);
+    SmtpClient::new(
+        (config.server.as_str(), config.port),
+        ClientSecurity::Opportunistic(tls_params),
+    )
+    .expect("Failed to create SMTP client")
+    .credentials(authentication::Credentials::new(user_name, password))
+    .authentication_mechanism(config.authentication_mechanism.clone().into())
+    .connection_reuse(ConnectionReuseParameters::ReuseUnlimited)
+    .transport()
+}
+
+/// Sends the mails to the members
 fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
     println!("Creating SMTP client");
 
-    let mut mailer = SmtpClient::new_simple(&config.domain)
-        .expect("Failed to create SMTP client")
-        .credentials(authentication::Credentials::new(
-            config.user_name.clone(),
-            config.password.clone(),
-        ))
-        .smtp_utf8(config.smtp_utf8)
-        .authentication_mechanism(config.authentication_mechanism.clone().into())
-        .connection_reuse(ConnectionReuseParameters::ReuseUnlimited)
-        .transport();
+    let mut mailer = create_smtp_transporter(config);
 
     for (receiver, text) in mails {
         let mut full_name = receiver.first_name.clone();
@@ -165,7 +242,7 @@ fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
 
         println!("Sending mail to {}", full_name);
 
-        if receiver.mail.is_empty() {
+        if receiver.email.is_empty() {
             eprintln!(
                 "Warning: {} is missing an email address - Skipped",
                 full_name
@@ -173,10 +250,15 @@ fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
             continue;
         }
 
+        let subject = config
+            .subject
+            .clone()
+            .unwrap_or_else(|| request_input("email subject"));
+
         let email = Email::builder()
-            .to((&receiver.mail, &full_name))
-            .from((&config.mail, &config.name))
-            .subject(&config.subject)
+            .to((&receiver.email, &full_name))
+            .from((&config.email, &config.name))
+            .subject(&subject)
             .text(text)
             .build();
 
@@ -198,6 +280,8 @@ fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
 }
 
 fn main() {
+    env_logger::init();
+
     let config = load_config();
     let members = load_members();
     let template = load_template();
