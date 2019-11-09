@@ -3,6 +3,7 @@
     "email": "sender mail address",
     "subject": "email subject",
     "domain": "domain",
+    "port": 0,
     "userName": "user name",
     "password": "password",
     "authentication": "login/plain/xoauth2"
