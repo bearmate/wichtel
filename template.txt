@@ -1,0 +1,8 @@
+Hello {{receiver}},
+
+You are the Wichtel for {{partner}}.
+
+This mail was automatically generated.
+
+Regards,
+{{sender}}

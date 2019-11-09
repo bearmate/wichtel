@@ -1,0 +1,10 @@
+{
+    "name": "sender name",
+    "mail": "sender mail address",
+    "subject": "email subject",
+    "domain": "domain",
+    "userName": "user_name",
+    "password": "password",
+    "smtpUtf8": false,
+    "authenticationMechanism": "login/plain/xoauth2"
+}

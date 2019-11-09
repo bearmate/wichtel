@@ -1,0 +1,10 @@
+{
+    "members": [
+        {
+            "firstName": "firstName",
+            "lastName": "lastName",
+            "family": "grouping, so everyone is wichtel for another family member",
+            "mail": "mail address"
+        }
+    ]
+}
