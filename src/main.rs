@@ -3,6 +3,7 @@ use lettre::{
     ClientTlsParameters, SmtpClient, SmtpTransport, Transport,
 };
 use lettre_email::Email;
+use log::info;
 use native_tls::TlsConnector;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ struct Configuration {
     /// SMTP server password
     password: Option<String>,
     /// SMTP server authentication mechanism
-    #[serde(rename = "authenticationMechanism")]
+    #[serde(rename = "authentication")]
     authentication_mechanism: ConfigAuthenticationMechanism,
 }
 
@@ -290,6 +291,11 @@ fn main() {
 
     let mut mails = Vec::new();
     for (wichtel, partner) in wichtel_schedule {
+        info!(
+            "{} is Wichtel for {}",
+            wichtel.first_name, partner.first_name
+        );
+
         let mail = get_mail_from_template(wichtel, partner, &config, &template);
         mails.push((wichtel, mail));
     }
