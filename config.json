@@ -2,7 +2,7 @@
     "name": "sender name",
     "email": "sender mail address",
     "subject": "email subject",
-    "domain": "domain",
+    "server": "server domain",
     "port": 0,
     "userName": "user name",
     "password": "password",
