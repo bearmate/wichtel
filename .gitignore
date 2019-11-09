@@ -1,5 +1,5 @@
 /target
 **/*.rs.bk
-config.json
-members.json
-template.txt
+/config.json
+/members.json
+/template.txt
