@@ -312,7 +312,6 @@ fn send_mails(
     mut wait_time: f32,
     retries: u16,
 ) {
-    println!("Creating SMTP client");
     let mut mailer = create_smtp_transporter(config);
 
     for (receiver, text) in mails {
