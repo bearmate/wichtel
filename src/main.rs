@@ -6,20 +6,59 @@ use lettre_email::Email;
 use log::info;
 use native_tls::TlsConnector;
 use rand::prelude::*;
+use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{prelude::*, BufReader};
+use std::path::{Path, PathBuf};
+use structopt::StructOpt;
 
 macro_rules! unwrap_or_exit {
-    ($expression:expr, $fail_msg:expr) => {
+    ($expression:expr, $($arg:tt)*) => {
         match $expression {
             Ok(x) => x,
             Err(err) => {
-                eprintln!("{}: {}", $fail_msg, err);
+                eprint!($($arg)*);
+                eprintln!(": {}", err);
                 std::process::exit(1)
             }
         }
     };
+}
+
+#[derive(Debug, StructOpt)]
+#[structopt(
+    name = "wichtel",
+    about = "A command line application for Julklapp organization."
+)]
+struct CmdLineArgs {
+    /// Configuration file
+    #[structopt(short, long, parse(from_os_str), default_value = "config.json")]
+    config: PathBuf,
+
+    /// Member list file
+    #[structopt(short, long, parse(from_os_str), default_value = "members.json")]
+    members: PathBuf,
+
+    /// Send mails only to these members
+    #[structopt(short, long)]
+    filter: Option<Vec<String>>,
+
+    /// Seed for the rng
+    #[structopt(short, long)]
+    seed: Option<u64>,
+
+    /// Initial wait time for each mail in seconds
+    #[structopt(short, long, default_value = "2.0")]
+    wait: f32,
+
+    /// Retries for failed mails with doubled wait time
+    #[structopt(short, long, default_value = "2")]
+    retries: u16,
+
+    /// Email template text
+    #[structopt(default_value = "template.txt")]
+    template: PathBuf,
 }
 
 /// The wichtel configuration.
@@ -95,32 +134,47 @@ struct Member {
 }
 
 /// Load configuration from config.json
-fn load_config() -> Configuration {
-    let config = unwrap_or_exit!(File::open("config.json"), "Could not open config.json");
+fn load_config(path: &Path) -> Configuration {
+    let config = unwrap_or_exit!(
+        File::open(path),
+        "Could not open {}",
+        path.to_string_lossy()
+    );
     let config = unwrap_or_exit!(
         serde_json::from_reader(BufReader::new(config)),
-        "Could not parse config.json"
+        "Could not parse {}",
+        path.to_string_lossy()
     );
     config
 }
 
 /// Load member list from members.json
-fn load_members() -> Members {
-    let members = unwrap_or_exit!(File::open("members.json"), "Could not open members.json");
+fn load_members(path: &Path) -> Members {
+    let members = unwrap_or_exit!(
+        File::open(path),
+        "Could not open {}",
+        path.to_string_lossy()
+    );
     let members = unwrap_or_exit!(
         serde_json::from_reader(BufReader::new(members)),
-        "Could not parse members.json"
+        "Could not parse {}",
+        path.to_string_lossy()
     );
     members
 }
 
 /// Load email text template from template.txt
-fn load_template() -> String {
-    let mut template = unwrap_or_exit!(File::open("template.txt"), "Could not open template.txt");
+fn load_template(path: &Path) -> String {
+    let mut template = unwrap_or_exit!(
+        File::open(path),
+        "Could not open {}",
+        path.to_string_lossy()
+    );
     let mut buffer = String::new();
     unwrap_or_exit!(
         template.read_to_string(&mut buffer),
-        "Could not read template.txt"
+        "Could not read {}",
+        path.to_string_lossy()
     );
     buffer
 }
@@ -140,8 +194,9 @@ where
 }
 
 /// Calculated random schedules until a schedule meets all requirements
-fn calculate_wichtel_schedule(member: &[Member]) -> Vec<(&Member, &Member)> {
-    let mut rng = rand::thread_rng();
+fn calculate_wichtel_schedule(member: &[Member], seed: u64) -> Vec<(&Member, &Member)> {
+    println!("Seed is {}", seed);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 
     let mut wichtel: Vec<&Member> = member.iter().collect();
     let mut partner: Vec<&Member> = wichtel.clone();
@@ -160,15 +215,35 @@ fn calculate_wichtel_schedule(member: &[Member]) -> Vec<(&Member, &Member)> {
     std::process::exit(1);
 }
 
+/// Filters wichtel schedule for specific names
+fn filter_wichtel_schedule(schedule: &mut Vec<(&Member, &Member)>, filter: &[String]) {
+    let prev_len = schedule.len();
+    *schedule = schedule
+        .into_iter()
+        .map(|x| *x)
+        .filter(|(wichtel, _)| {
+            let mut full_name = wichtel.first_name.clone();
+            full_name += " ";
+            full_name += &wichtel.last_name;
+            filter.contains(&wichtel.first_name) || filter.contains(&full_name)
+        })
+        .collect();
+    if prev_len == schedule.len() {
+        eprintln!("Warning: Filter was not applicable");
+    }
+}
+
 /// replace "sender", "receiver" and "partner" in the email template text
 fn get_mail_from_template(
     wichtel: &Member,
     partner: &Member,
-    config: &Configuration,
+    sender: &str,
     template: &str,
 ) -> String {
+    info!("{} -> {}", wichtel.first_name, partner.first_name);
+
     let mut text = template.to_string();
-    text = text.replace("{{sender}}", &config.name);
+    text = text.replace("{{sender}}", &sender);
     text = text.replace("{{receiver}}", &wichtel.first_name);
     text = text.replace("{{partner}}", &partner.first_name);
     text
@@ -231,38 +306,37 @@ fn create_smtp_transporter(config: &Configuration) -> SmtpTransport {
 }
 
 /// Sends the mails to the members
-fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
+fn send_mails(
+    mails: Vec<(&Member, String)>,
+    config: &Configuration,
+    mut wait_time: f32,
+    retries: u16,
+) {
     println!("Creating SMTP client");
-
     let mut mailer = create_smtp_transporter(config);
 
     for (receiver, text) in mails {
-        let mut full_name = receiver.first_name.clone();
-        full_name += " ";
-        full_name += &receiver.last_name;
-
-        println!("Sending mail to {}", full_name);
-
         if receiver.email.is_empty() {
             eprintln!(
-                "Warning: {} is missing an email address - Skipped",
-                full_name
+                "Warning: {} {} is missing an email address - Skipped",
+                receiver.first_name, receiver.last_name
             );
             continue;
         }
 
+        let mut full_name = receiver.first_name.clone();
+        full_name += " ";
+        full_name += &receiver.last_name;
         let subject = config
             .subject
             .clone()
             .unwrap_or_else(|| request_input("email subject"));
-
         let email = Email::builder()
             .to((&receiver.email, &full_name))
             .from((&config.email, &config.name))
             .subject(&subject)
             .text(text)
             .build();
-
         if !email.is_ok() {
             eprintln!(
                 "Warning: generated email for {} is not valid - Skipped",
@@ -270,10 +344,28 @@ fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
             );
             continue;
         }
-        let email = email.unwrap();
 
-        if let Err(err) = mailer.send(email.into()) {
-            eprintln!("Warning: Failed to send Mail: {}", err);
+        let email = email.unwrap();
+        for i in 0..=retries {
+            if i == 0 {
+                print!("Sending mail to {}... ", full_name);
+            } else {
+                print!("Retrying sending mail to {} ({})...", full_name, i);
+                wait_time += wait_time;
+            }
+
+            std::thread::sleep(std::time::Duration::from_secs_f32(wait_time));
+
+            match mailer.send(email.clone().into()) {
+                Ok(_) => {
+                    println!("successfull!");
+                    break;
+                }
+                Err(err) => {
+                    println!("failed! ({})", err);
+                    continue;
+                }
+            }
         }
     }
 
@@ -283,22 +375,23 @@ fn send_mails(mails: Vec<(&Member, String)>, config: &Configuration) {
 fn main() {
     env_logger::init();
 
-    let config = load_config();
-    let members = load_members();
-    let template = load_template();
+    let args = CmdLineArgs::from_args();
+    let config = load_config(&args.config);
+    let members = load_members(&args.members);
+    let template = load_template(&args.template);
 
-    let wichtel_schedule = calculate_wichtel_schedule(&members.members);
+    let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
+    let mut wichtel_schedule = calculate_wichtel_schedule(&members.members, seed);
+
+    if let Some(ref filter) = args.filter {
+        filter_wichtel_schedule(&mut wichtel_schedule, filter);
+    }
 
     let mut mails = Vec::new();
     for (wichtel, partner) in wichtel_schedule {
-        info!(
-            "{} is Wichtel for {}",
-            wichtel.first_name, partner.first_name
-        );
-
-        let mail = get_mail_from_template(wichtel, partner, &config, &template);
+        let mail = get_mail_from_template(wichtel, partner, &config.name, &template);
         mails.push((wichtel, mail));
     }
 
-    send_mails(mails, &config);
+    send_mails(mails, &config, args.wait, args.retries);
 }
