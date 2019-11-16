@@ -3,7 +3,7 @@ use lettre::{
     ClientTlsParameters, SmtpClient, SmtpTransport, Transport,
 };
 use lettre_email::Email;
-use log::info;
+use log::debug;
 use native_tls::TlsConnector;
 use rand::prelude::*;
 use rand::SeedableRng;
@@ -240,12 +240,14 @@ fn get_mail_from_template(
     sender: &str,
     template: &str,
 ) -> String {
-    info!("{} -> {}", wichtel.first_name, partner.first_name);
+    debug!("{} -> {}", wichtel.first_name, partner.first_name);
 
     let mut text = template.to_string();
     text = text.replace("{{sender}}", &sender);
     text = text.replace("{{receiver}}", &wichtel.first_name);
     text = text.replace("{{partner}}", &partner.first_name);
+
+    debug!("{}", text);
     text
 }
 
