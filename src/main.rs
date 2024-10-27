@@ -1,10 +1,7 @@
-use lettre::{
-    smtp::{authentication, ClientSecurity, ConnectionReuseParameters},
-    ClientTlsParameters, SmtpClient, SmtpTransport, Transport,
-};
-use lettre_email::Email;
+use lettre::message::Mailbox;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism as AuthenticationMechanism};
+use lettre::{Message, SmtpTransport, Transport};
 use log::debug;
-use native_tls::TlsConnector;
 use rand::prelude::*;
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
@@ -100,13 +97,13 @@ enum ConfigAuthenticationMechanism {
     Xoauth2,
 }
 
-impl Into<authentication::Mechanism> for ConfigAuthenticationMechanism {
-    fn into(self) -> authentication::Mechanism {
+impl Into<AuthenticationMechanism> for ConfigAuthenticationMechanism {
+    fn into(self) -> AuthenticationMechanism {
         use ConfigAuthenticationMechanism::*;
         match self {
-            Login => authentication::Mechanism::Login,
-            Plain => authentication::Mechanism::Plain,
-            Xoauth2 => authentication::Mechanism::Xoauth2,
+            Login => AuthenticationMechanism::Login,
+            Plain => AuthenticationMechanism::Plain,
+            Xoauth2 => AuthenticationMechanism::Xoauth2,
         }
     }
 }
@@ -290,21 +287,13 @@ fn create_smtp_transporter(config: &Configuration) -> SmtpTransport {
         .clone()
         .unwrap_or_else(|| request_password());
 
-    // TLS is according to SmtpClient::new_simple but with custom port
-    let tls_connector = TlsConnector::builder()
-        .min_protocol_version(Some(lettre::smtp::client::net::DEFAULT_TLS_PROTOCOLS[0]))
+    let creds = Credentials::new(user_name, password);
+
+    SmtpTransport::relay(&config.server)
+        .expect("Failed to create SMTP transport")
+        .credentials(creds)
+        .authentication(vec![config.authentication_mechanism.clone().into()])
         .build()
-        .expect("Failed to create TLS connector");
-    let tls_params = ClientTlsParameters::new(config.server.clone(), tls_connector);
-    SmtpClient::new(
-        (config.server.as_str(), config.port),
-        ClientSecurity::Opportunistic(tls_params),
-    )
-    .expect("Failed to create SMTP client")
-    .credentials(authentication::Credentials::new(user_name, password))
-    .authentication_mechanism(config.authentication_mechanism.clone().into())
-    .connection_reuse(ConnectionReuseParameters::ReuseUnlimited)
-    .transport()
 }
 
 /// Sends the mails to the members
@@ -314,7 +303,13 @@ fn send_mails(
     mut wait_time: f32,
     retries: u16,
 ) {
-    let mut mailer = create_smtp_transporter(config);
+    let mailer = create_smtp_transporter(config);
+
+    let sender_address = config
+        .email
+        .parse()
+        .expect("Failed to parse sender email address");
+    let sender_mailbox = Mailbox::new(Some(config.name.clone()), sender_address);
 
     for (receiver, text) in mails {
         if receiver.email.is_empty() {
@@ -332,21 +327,20 @@ fn send_mails(
             .subject
             .clone()
             .unwrap_or_else(|| request_input("email subject"));
-        let email = Email::builder()
-            .to((&receiver.email, &full_name))
-            .from((&config.email, &config.name))
-            .subject(&subject)
-            .text(text)
-            .build();
-        if !email.is_ok() {
-            eprintln!(
-                "Warning: generated email for {} is not valid - Skipped",
-                full_name
-            );
-            continue;
-        }
 
-        let email = email.unwrap();
+        let receiver_address = receiver.email.parse().expect(&format!(
+            "Failed to parse receiver email address: {}",
+            receiver.email
+        ));
+        let receiver_mailbox = Mailbox::new(Some(full_name.clone()), receiver_address);
+
+        let email = Message::builder()
+            .to(receiver_mailbox)
+            .from(sender_mailbox.clone())
+            .subject(&subject)
+            .body(text)
+            .expect("Failed to create email");
+
         for i in 0..=retries {
             if i == 0 {
                 print!("Sending mail to {}... ", full_name);
@@ -357,7 +351,7 @@ fn send_mails(
 
             std::thread::sleep(std::time::Duration::from_secs_f32(wait_time));
 
-            match mailer.send(email.clone().into()) {
+            match mailer.send(&email) {
                 Ok(_) => {
                     println!("successfull!");
                     break;
@@ -369,8 +363,6 @@ fn send_mails(
             }
         }
     }
-
-    mailer.close();
 }
 
 fn main() {
