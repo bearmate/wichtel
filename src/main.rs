@@ -273,7 +273,7 @@ fn request_input(requested: &str) -> String {
 /// request a password from stdin
 fn request_password() -> String {
     loop {
-        if let Ok(password) = rpassword::read_password_from_tty(Some("Enter password: ")) {
+        if let Ok(password) = rpassword::prompt_password("Enter password: ") {
             break password;
         }
     }
