@@ -1,16 +1,14 @@
-use lettre::{
-    smtp::{authentication, ClientSecurity, ConnectionReuseParameters},
-    ClientTlsParameters, SmtpClient, SmtpTransport, Transport,
-};
-use lettre_email::Email;
-use log::debug;
-use native_tls::TlsConnector;
+use lettre::message::Mailbox;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Message, SmtpTransport, Transport};
+use log::{debug, trace};
 use rand::prelude::*;
 use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{prelude::*, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use structopt::StructOpt;
 
 macro_rules! unwrap_or_exit {
@@ -33,31 +31,43 @@ macro_rules! unwrap_or_exit {
 )]
 struct CmdLineArgs {
     /// Configuration file
-    #[structopt(short, long, parse(from_os_str), default_value = "config.json")]
+    #[structopt(long, parse(from_os_str))]
     config: PathBuf,
 
-    /// Member list file
-    #[structopt(short, long, parse(from_os_str), default_value = "members.json")]
-    members: PathBuf,
+    /// Participant list file
+    #[structopt(long, parse(from_os_str))]
+    participants: PathBuf,
 
     /// Send mails only to these members
-    #[structopt(short, long)]
+    #[structopt(long)]
     filter: Option<Vec<String>>,
 
     /// Seed for the rng
-    #[structopt(short, long)]
+    #[structopt(long)]
     seed: Option<u64>,
 
     /// Initial wait time for each mail in seconds
-    #[structopt(short, long, default_value = "2.0")]
+    #[structopt(long, default_value = "2.0")]
     wait: f32,
 
     /// Retries for failed mails with doubled wait time
-    #[structopt(short, long, default_value = "2")]
+    #[structopt(long, default_value = "2")]
     retries: u16,
 
+    /// Name of the mail sender
+    #[structopt(long)]
+    name: String,
+
+    /// Mail subject
+    #[structopt(long)]
+    subject: String,
+
+    /// Do not actually send the mails
+    #[structopt(long)]
+    test: bool,
+
     /// Email template text
-    #[structopt(default_value = "template.txt")]
+    #[structopt(long)]
     template: PathBuf,
 }
 
@@ -67,48 +77,29 @@ struct CmdLineArgs {
 /// informations about the sender and the subject of the generated mails
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Configuration {
-    /// Name of the sender
-    name: String,
     /// email address of the sender
     email: String,
-    /// subject for the generated mail addresses
-    subject: Option<String>,
     /// SMTP server domain name
     server: String,
-    /// SMTP port to connect to
-    port: u16,
+    /// SMTP port to connect to (defaults to 587)
+    port: Option<u16>,
     /// SMTP server user name
     #[serde(rename = "userName")]
     user_name: Option<String>,
     /// SMTP server password
     password: Option<String>,
-    /// SMTP server authentication mechanism
-    #[serde(rename = "authentication")]
-    authentication_mechanism: ConfigAuthenticationMechanism,
+    /// SMTP encryption
+    security: Encryption,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-enum ConfigAuthenticationMechanism {
-    /// use only for outlook
-    #[serde(rename = "login")]
-    Login,
-    /// plain authentication mechanism
-    #[serde(rename = "plain")]
-    Plain,
-    /// authenticate with XOAuth2
-    #[serde(rename = "xoauth2")]
-    Xoauth2,
-}
-
-impl Into<authentication::Mechanism> for ConfigAuthenticationMechanism {
-    fn into(self) -> authentication::Mechanism {
-        use ConfigAuthenticationMechanism::*;
-        match self {
-            Login => authentication::Mechanism::Login,
-            Plain => authentication::Mechanism::Plain,
-            Xoauth2 => authentication::Mechanism::Xoauth2,
-        }
-    }
+enum Encryption {
+    /// Establish SMTP communication with implicit SSL/TLS
+    #[serde(rename = "SSL/TLS")]
+    SslTls,
+    /// Establish SMTP communication with STARTTLS
+    #[serde(rename = "STARTTLS")]
+    StartTls,
 }
 
 /// Members of the "Julklapp"
@@ -247,7 +238,7 @@ fn get_mail_from_template(
     text = text.replace("{{receiver}}", &wichtel.first_name);
     text = text.replace("{{partner}}", &partner.first_name);
 
-    debug!("{}", text);
+    trace!("{}", text);
     text
 }
 
@@ -273,7 +264,7 @@ fn request_input(requested: &str) -> String {
 /// request a password from stdin
 fn request_password() -> String {
     loop {
-        if let Ok(password) = rpassword::read_password_from_tty(Some("Enter password: ")) {
+        if let Ok(password) = rpassword::prompt_password("Enter password: ") {
             break password;
         }
     }
@@ -290,31 +281,40 @@ fn create_smtp_transporter(config: &Configuration) -> SmtpTransport {
         .clone()
         .unwrap_or_else(|| request_password());
 
-    // TLS is according to SmtpClient::new_simple but with custom port
-    let tls_connector = TlsConnector::builder()
-        .min_protocol_version(Some(lettre::smtp::client::net::DEFAULT_TLS_PROTOCOLS[0]))
+    let creds = Credentials::new(user_name, password);
+
+    let mut transport = match config.security {
+        Encryption::SslTls => SmtpTransport::relay(&config.server),
+        Encryption::StartTls => SmtpTransport::starttls_relay(&config.server),
+    }
+    .unwrap();
+
+    if let Some(port) = config.port {
+        transport = transport.port(port);
+    }
+
+    transport
+        .credentials(creds)
+        .timeout(Some(Duration::from_secs(10)))
         .build()
-        .expect("Failed to create TLS connector");
-    let tls_params = ClientTlsParameters::new(config.server.clone(), tls_connector);
-    SmtpClient::new(
-        (config.server.as_str(), config.port),
-        ClientSecurity::Opportunistic(tls_params),
-    )
-    .expect("Failed to create SMTP client")
-    .credentials(authentication::Credentials::new(user_name, password))
-    .authentication_mechanism(config.authentication_mechanism.clone().into())
-    .connection_reuse(ConnectionReuseParameters::ReuseUnlimited)
-    .transport()
 }
 
 /// Sends the mails to the members
 fn send_mails(
+    sender: &str,
+    subject: &str,
     mails: Vec<(&Member, String)>,
     config: &Configuration,
     mut wait_time: f32,
     retries: u16,
 ) {
-    let mut mailer = create_smtp_transporter(config);
+    let mailer = create_smtp_transporter(config);
+
+    let sender_address = config
+        .email
+        .parse()
+        .expect("Failed to parse sender email address");
+    let sender_mailbox = Mailbox::new(Some(sender.to_string()), sender_address);
 
     for (receiver, text) in mails {
         if receiver.email.is_empty() {
@@ -328,25 +328,20 @@ fn send_mails(
         let mut full_name = receiver.first_name.clone();
         full_name += " ";
         full_name += &receiver.last_name;
-        let subject = config
-            .subject
-            .clone()
-            .unwrap_or_else(|| request_input("email subject"));
-        let email = Email::builder()
-            .to((&receiver.email, &full_name))
-            .from((&config.email, &config.name))
-            .subject(&subject)
-            .text(text)
-            .build();
-        if !email.is_ok() {
-            eprintln!(
-                "Warning: generated email for {} is not valid - Skipped",
-                full_name
-            );
-            continue;
-        }
 
-        let email = email.unwrap();
+        let receiver_address = receiver.email.parse().expect(&format!(
+            "Failed to parse receiver email address: {}",
+            receiver.email
+        ));
+        let receiver_mailbox = Mailbox::new(Some(full_name.clone()), receiver_address);
+
+        let email = Message::builder()
+            .to(receiver_mailbox)
+            .from(sender_mailbox.clone())
+            .subject(subject)
+            .body(text)
+            .expect("Failed to create email");
+
         for i in 0..=retries {
             if i == 0 {
                 print!("Sending mail to {}... ", full_name);
@@ -357,7 +352,7 @@ fn send_mails(
 
             std::thread::sleep(std::time::Duration::from_secs_f32(wait_time));
 
-            match mailer.send(email.clone().into()) {
+            match mailer.send(&email) {
                 Ok(_) => {
                     println!("successfull!");
                     break;
@@ -369,8 +364,6 @@ fn send_mails(
             }
         }
     }
-
-    mailer.close();
 }
 
 fn main() {
@@ -378,11 +371,11 @@ fn main() {
 
     let args = CmdLineArgs::from_args();
     let config = load_config(&args.config);
-    let members = load_members(&args.members);
+    let participants = load_members(&args.participants);
     let template = load_template(&args.template);
 
     let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
-    let mut wichtel_schedule = calculate_wichtel_schedule(&members.members, seed);
+    let mut wichtel_schedule = calculate_wichtel_schedule(&participants.members, seed);
 
     if let Some(ref filter) = args.filter {
         filter_wichtel_schedule(&mut wichtel_schedule, filter);
@@ -390,9 +383,18 @@ fn main() {
 
     let mut mails = Vec::new();
     for (wichtel, partner) in wichtel_schedule {
-        let mail = get_mail_from_template(wichtel, partner, &config.name, &template);
+        let mail = get_mail_from_template(wichtel, partner, &args.name, &template);
         mails.push((wichtel, mail));
     }
 
-    send_mails(mails, &config, args.wait, args.retries);
+    if !args.test {
+        send_mails(
+            &args.name,
+            &args.subject,
+            mails,
+            &config,
+            args.wait,
+            args.retries,
+        );
+    }
 }
