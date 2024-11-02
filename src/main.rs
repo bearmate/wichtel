@@ -84,7 +84,7 @@ struct Configuration {
     /// SMTP port to connect to (defaults to 587)
     port: Option<u16>,
     /// SMTP server user name
-    #[serde(rename = "userName")]
+    #[serde(rename = "username")]
     user_name: Option<String>,
     /// SMTP server password
     password: Option<String>,

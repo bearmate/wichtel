@@ -1,10 +1,9 @@
 {
     "name": "sender name",
     "email": "sender mail address",
-    "subject": "email subject",
     "server": "server domain",
-    "port": 0,
-    "userName": "user name",
+    "port": 587,
+    "username": "user name",
     "password": "password",
-    "authentication": "login/plain/xoauth2"
+    "security": "SSL/TLS or STARTTLS"
 }
