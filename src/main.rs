@@ -69,6 +69,18 @@ struct CmdLineArgs {
     /// Email template text
     #[structopt(long)]
     template: PathBuf,
+
+    /// Output path for encyrpted Wichtel schedule
+    #[structopt(long)]
+    output: Option<PathBuf>,
+
+    /// Path to the encrypted previous schedule which is used to avoid schedules with the same pairings
+    #[structopt(long)]
+    previous: Option<PathBuf>,
+
+    /// Key to decrypt the previous schedule file
+    #[structopt(long)]
+    key: Option<u64>,
 }
 
 /// The wichtel configuration.
@@ -109,7 +121,7 @@ struct Members {
 }
 
 /// Member of the "Julklapp"
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 struct Member {
     /// First name of the member
     #[serde(rename = "firstName")]
@@ -172,20 +184,51 @@ fn load_template(path: &Path) -> String {
 
 /// Validates if the calculated schedule meets all requirements.
 /// * A wichtel and the according partner should not have the same "family"
-fn meets_requirements<'a, I>(schedule: I) -> bool
+/// * A wichtel and the according partner should not have been the same in the previous schedule
+fn meets_requirements<'a, I>(
+    schedule: I,
+    previous_schedule: Option<&'_ Vec<(Member, Member)>>,
+) -> bool
 where
     I: Iterator<Item = (&'a Member, &'a Member)>,
 {
     for (wichtel, partner) in schedule {
         if wichtel.family == partner.family {
+            debug!(
+                "Schedule denied: {} -> {} (same family)",
+                wichtel.first_name, partner.first_name
+            );
             return false;
+        }
+
+        if let Some(ref previous_schedule) = previous_schedule {
+            if previous_schedule
+                .iter()
+                .find(|(prev_wichtel, prev_partner)| {
+                    prev_wichtel.first_name == wichtel.first_name
+                        && prev_wichtel.last_name == wichtel.last_name
+                        && prev_partner.first_name == partner.first_name
+                        && prev_partner.last_name == partner.last_name
+                })
+                .is_some()
+            {
+                debug!(
+                    "Schedule denied: {} -> {} (previous schedule)",
+                    wichtel.first_name, partner.first_name
+                );
+                return false;
+            }
         }
     }
     true
 }
 
 /// Calculated random schedules until a schedule meets all requirements
-fn calculate_wichtel_schedule(member: &[Member], seed: u64) -> Vec<(&Member, &Member)> {
+fn calculate_wichtel_schedule<'a>(
+    member: &'a [Member],
+    seed: u64,
+    previous_schedule: Option<&'_ Vec<(Member, Member)>>,
+) -> Vec<(&'a Member, &'a Member)> {
     println!("Seed is {}", seed);
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
 
@@ -197,7 +240,7 @@ fn calculate_wichtel_schedule(member: &[Member], seed: u64) -> Vec<(&Member, &Me
         partner.shuffle(&mut rng);
 
         let schedule = wichtel.iter().map(|w| *w).zip(partner.iter().map(|p| *p));
-        if meets_requirements(schedule.clone()) {
+        if meets_requirements(schedule.clone(), previous_schedule) {
             return schedule.collect();
         }
     }
@@ -222,6 +265,42 @@ fn filter_wichtel_schedule(schedule: &mut Vec<(&Member, &Member)>, filter: &[Str
     if prev_len == schedule.len() {
         eprintln!("Warning: Filter was not applicable");
     }
+}
+
+/// Load wichtel schedule from a file
+fn load_previous_schedule(path: &Path, key: Option<&str>) -> Vec<(Member, Member)> {
+    let mut file = unwrap_or_exit!(
+        File::open(path),
+        "Could not open {}",
+        path.to_string_lossy()
+    );
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .expect("Failed to read encrypted schedule file");
+
+    if let Some(key) = key {
+        bytes =
+            simplecrypt::decrypt(&bytes, key.as_bytes()).expect("Failed to decrypt schedule file");
+    }
+
+    let text = String::from_utf8(bytes).expect("Failed to read schedule file (not valid UTF-8)");
+    serde_json::from_str(&text).expect("Failed to deserialize previous schedule file")
+}
+
+/// Save wichtel schedule to a file
+fn save_wichtel_schedule(schedule: &Vec<(&Member, &Member)>, path: &Path, key: &str) {
+    let text = serde_json::to_string(schedule).expect("Failed to serialize schedule");
+    let encrypted_schedule = simplecrypt::encrypt(text.as_bytes(), key.as_bytes());
+
+    let mut file = unwrap_or_exit!(
+        File::create(path),
+        "Could not create {}",
+        path.to_string_lossy()
+    );
+
+    file.write_all(&encrypted_schedule)
+        .expect("Failed to write encrypted schedule to file");
 }
 
 /// replace "sender", "receiver" and "partner" in the email template text
@@ -373,12 +452,22 @@ fn main() {
     let config = load_config(&args.config);
     let participants = load_members(&args.participants);
     let template = load_template(&args.template);
-
     let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
-    let mut wichtel_schedule = calculate_wichtel_schedule(&participants.members, seed);
+
+    let key = args.key.map(|key| key.to_string());
+    let previous_schedule = args
+        .previous
+        .map(|path| load_previous_schedule(&path, key.as_deref()));
+
+    let mut wichtel_schedule =
+        calculate_wichtel_schedule(&participants.members, seed, previous_schedule.as_ref());
 
     if let Some(ref filter) = args.filter {
         filter_wichtel_schedule(&mut wichtel_schedule, filter);
+    }
+
+    if let Some(output) = args.output.as_deref() {
+        save_wichtel_schedule(&wichtel_schedule, output, &seed.to_string());
     }
 
     let mut mails = Vec::new();
@@ -397,4 +486,48 @@ fn main() {
             args.retries,
         );
     }
+}
+
+#[test]
+fn test_schedule_calculation() {
+    let participants = r#"{ "members": [
+        { "firstName": "a", "lastName": "A", "family": "1", "email": "" },
+        { "firstName": "b", "lastName": "B", "family": "2", "email": "" },
+        { "firstName": "c", "lastName": "C", "family": "2", "email": "" },
+        { "firstName": "d", "lastName": "D", "family": "3", "email": "" },
+        { "firstName": "e", "lastName": "E", "family": "3", "email": "" },
+        { "firstName": "f", "lastName": "F", "family": "3", "email": "" },
+        { "firstName": "g", "lastName": "G", "family": "4", "email": "" },
+        { "firstName": "h", "lastName": "H", "family": "4", "email": "" },
+        { "firstName": "i", "lastName": "I", "family": "4", "email": "" },
+        { "firstName": "j", "lastName": "J", "family": "4", "email": "" }
+    ] }"#;
+    let participants: Members = serde_json::from_str(participants).unwrap();
+    let mut seed = rand::thread_rng().gen();
+    let path = Path::new("test_schedule_calculation.dat");
+
+    let schedule = calculate_wichtel_schedule(&participants.members, seed, None);
+    save_wichtel_schedule(&schedule, path, &seed.to_string());
+
+    for _ in 0..20 {
+        let prev_schedule = load_previous_schedule(path, Some(&seed.to_string()));
+
+        seed = rand::thread_rng().gen();
+
+        let schedule =
+            calculate_wichtel_schedule(&participants.members, seed, Some(&prev_schedule));
+
+        for (wichtel, partner) in &schedule {
+            if prev_schedule.contains(&((*wichtel).clone(), (*partner).clone())) {
+                panic!("Invalid schedule");
+            }
+            if wichtel == partner || wichtel.family == partner.family {
+                panic!("Invalid schedule");
+            }
+        }
+
+        save_wichtel_schedule(&schedule, path, &seed.to_string());
+    }
+
+    std::fs::remove_file(path).unwrap();
 }
