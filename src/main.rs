@@ -1,28 +1,17 @@
-use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::{Message, SmtpTransport, Transport};
+use anyhow::Context;
 use log::{debug, trace};
 use rand::prelude::*;
-use rand::SeedableRng;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::{prelude::*, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use structopt::StructOpt;
 
-macro_rules! unwrap_or_exit {
-    ($expression:expr, $($arg:tt)*) => {
-        match $expression {
-            Ok(x) => x,
-            Err(err) => {
-                eprint!($($arg)*);
-                eprintln!(": {}", err);
-                std::process::exit(1)
-            }
-        }
-    };
-}
+use crate::mail::{Mail, SmtpConfiguration};
+use crate::wichtel::{Assignment, Wichtel};
+
+mod mail;
+mod wichtel;
 
 #[derive(Debug, StructOpt)]
 #[structopt(
@@ -83,230 +72,98 @@ struct CmdLineArgs {
     key: Option<u64>,
 }
 
-/// The wichtel configuration.
-///
-/// Combines information about the SMTP server to connect to as well as some
-/// informations about the sender and the subject of the generated mails
-#[derive(Serialize, Deserialize, Debug, Clone)]
-struct Configuration {
-    /// email address of the sender
-    email: String,
-    /// SMTP server domain name
-    server: String,
-    /// SMTP port to connect to (defaults to 587)
-    port: Option<u16>,
-    /// SMTP server user name
-    #[serde(rename = "username")]
-    user_name: Option<String>,
-    /// SMTP server password
-    password: Option<String>,
-    /// SMTP encryption
-    security: Encryption,
-}
+fn main() -> anyhow::Result<()> {
+    env_logger::init();
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-enum Encryption {
-    /// Establish SMTP communication with implicit SSL/TLS
-    #[serde(rename = "SSL/TLS")]
-    SslTls,
-    /// Establish SMTP communication with STARTTLS
-    #[serde(rename = "STARTTLS")]
-    StartTls,
-}
+    let args = CmdLineArgs::from_args();
+    let config = File::open(args.config).context("Failed top open config file")?;
+    let config = load_config(config)?;
+    let participants =
+        File::open(args.participants).context("Failed top open participants file")?;
+    let participants = load_members(participants)?;
+    let template = File::open(args.template).context("Failed to open template file")?;
+    let template = load_template(template)?;
+    let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
 
-/// Members of the "Julklapp"
-#[derive(Serialize, Deserialize, Debug)]
-struct Members {
-    members: Vec<Member>,
-}
+    let key = args.key.map(|key| key.to_string());
 
-/// Member of the "Julklapp"
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-struct Member {
-    /// First name of the member
-    #[serde(rename = "firstName")]
-    first_name: String,
-    /// Last name of the member
-    #[serde(rename = "lastName")]
-    last_name: String,
-    /// Family name - arbitrary name to group the members.
-    /// Members with the same family will not be matched with each other.
-    family: String,
-    /// Email address of the member
-    email: String,
+    let previous_schedule = if let Some(path) = args.previous {
+        let schedule = File::open(path).context("Failed to open previous schedule file")?;
+        Some(load_previous_schedule(schedule, key.as_deref())?)
+    } else {
+        None
+    };
+
+    let mut wichtel_schedule = crate::wichtel::calculate_wichtel_schedule(
+        &participants,
+        seed,
+        previous_schedule.as_ref().map(|a| &a[..]),
+    )?;
+
+    if let Some(ref filter) = args.filter {
+        crate::wichtel::filter_wichtel_schedule(&mut wichtel_schedule, filter);
+    }
+
+    if let Some(output) = args.output.as_deref() {
+        save_wichtel_schedule(&wichtel_schedule, output, &seed.to_string())?;
+    }
+
+    let mut mails = Vec::new();
+    for Assignment { wichtel, partner } in wichtel_schedule {
+        let mail = get_mail_from_template(&wichtel, &partner, &args.name, &template);
+        let mail = Mail {
+            name: wichtel.first_name + " " + &wichtel.last_name,
+            address: wichtel.email,
+            text: mail,
+        };
+        mails.push(mail);
+    }
+
+    if !args.test {
+        crate::mail::send_mails(
+            &args.name,
+            &args.subject,
+            mails,
+            &config,
+            args.wait,
+            args.retries,
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Load configuration from config.json
-fn load_config(path: &Path) -> Configuration {
-    let config = unwrap_or_exit!(
-        File::open(path),
-        "Could not open {}",
-        path.to_string_lossy()
-    );
-    let config = unwrap_or_exit!(
-        serde_json::from_reader(BufReader::new(config)),
-        "Could not parse {}",
-        path.to_string_lossy()
-    );
-    config
+fn load_config(reader: impl Read) -> anyhow::Result<SmtpConfiguration> {
+    serde_json::from_reader(BufReader::new(reader)).context("Failed to parse config")
 }
 
 /// Load member list from members.json
-fn load_members(path: &Path) -> Members {
-    let members = unwrap_or_exit!(
-        File::open(path),
-        "Could not open {}",
-        path.to_string_lossy()
-    );
-    let members = unwrap_or_exit!(
-        serde_json::from_reader(BufReader::new(members)),
-        "Could not parse {}",
-        path.to_string_lossy()
-    );
-    members
+fn load_members(reader: impl Read) -> anyhow::Result<Vec<Wichtel>> {
+    #[derive(Debug, Deserialize)]
+    struct Members {
+        members: Vec<Wichtel>,
+    }
+
+    let members: Members =
+        serde_json::from_reader(BufReader::new(reader)).context("Failed to parse members")?;
+
+    Ok(members.members)
 }
 
 /// Load email text template from template.txt
-fn load_template(path: &Path) -> String {
-    let mut template = unwrap_or_exit!(
-        File::open(path),
-        "Could not open {}",
-        path.to_string_lossy()
-    );
+fn load_template(mut template: impl Read) -> anyhow::Result<String> {
     let mut buffer = String::new();
-    unwrap_or_exit!(
-        template.read_to_string(&mut buffer),
-        "Could not read {}",
-        path.to_string_lossy()
-    );
-    buffer
-}
-
-/// Validates if the calculated schedule meets all requirements.
-/// * A wichtel and the according partner should not have the same "family"
-/// * A wichtel and the according partner should not have been the same in the previous schedule
-fn meets_requirements<'a, I>(
-    schedule: I,
-    previous_schedule: Option<&'_ Vec<(Member, Member)>>,
-) -> bool
-where
-    I: Iterator<Item = (&'a Member, &'a Member)>,
-{
-    for (wichtel, partner) in schedule {
-        if wichtel.family == partner.family {
-            debug!(
-                "Schedule denied: {} -> {} (same family)",
-                wichtel.first_name, partner.first_name
-            );
-            return false;
-        }
-
-        if let Some(ref previous_schedule) = previous_schedule {
-            if previous_schedule
-                .iter()
-                .find(|(prev_wichtel, prev_partner)| {
-                    prev_wichtel.first_name == wichtel.first_name
-                        && prev_wichtel.last_name == wichtel.last_name
-                        && prev_partner.first_name == partner.first_name
-                        && prev_partner.last_name == partner.last_name
-                })
-                .is_some()
-            {
-                debug!(
-                    "Schedule denied: {} -> {} (previous schedule)",
-                    wichtel.first_name, partner.first_name
-                );
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Calculated random schedules until a schedule meets all requirements
-fn calculate_wichtel_schedule<'a>(
-    member: &'a [Member],
-    seed: u64,
-    previous_schedule: Option<&'_ Vec<(Member, Member)>>,
-) -> Vec<(&'a Member, &'a Member)> {
-    println!("Seed is {}", seed);
-    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-
-    let mut wichtel: Vec<&Member> = member.iter().collect();
-    let mut partner: Vec<&Member> = wichtel.clone();
-
-    for _ in 0..1000000 {
-        wichtel.shuffle(&mut rng);
-        partner.shuffle(&mut rng);
-
-        let schedule = wichtel.iter().map(|w| *w).zip(partner.iter().map(|p| *p));
-        if meets_requirements(schedule.clone(), previous_schedule) {
-            return schedule.collect();
-        }
-    }
-
-    eprintln!("Could not determine member permutation fitting all requirements");
-    std::process::exit(1);
-}
-
-/// Filters wichtel schedule for specific names
-fn filter_wichtel_schedule(schedule: &mut Vec<(&Member, &Member)>, filter: &[String]) {
-    let prev_len = schedule.len();
-    *schedule = schedule
-        .into_iter()
-        .map(|x| *x)
-        .filter(|(wichtel, _)| {
-            let mut full_name = wichtel.first_name.clone();
-            full_name += " ";
-            full_name += &wichtel.last_name;
-            filter.contains(&wichtel.first_name) || filter.contains(&full_name)
-        })
-        .collect();
-    if prev_len == schedule.len() {
-        eprintln!("Warning: Filter was not applicable");
-    }
-}
-
-/// Load wichtel schedule from a file
-fn load_previous_schedule(path: &Path, key: Option<&str>) -> Vec<(Member, Member)> {
-    let mut file = unwrap_or_exit!(
-        File::open(path),
-        "Could not open {}",
-        path.to_string_lossy()
-    );
-
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .expect("Failed to read encrypted schedule file");
-
-    if let Some(key) = key {
-        bytes =
-            simplecrypt::decrypt(&bytes, key.as_bytes()).expect("Failed to decrypt schedule file");
-    }
-
-    let text = String::from_utf8(bytes).expect("Failed to read schedule file (not valid UTF-8)");
-    serde_json::from_str(&text).expect("Failed to deserialize previous schedule file")
-}
-
-/// Save wichtel schedule to a file
-fn save_wichtel_schedule(schedule: &Vec<(&Member, &Member)>, path: &Path, key: &str) {
-    let text = serde_json::to_string(schedule).expect("Failed to serialize schedule");
-    let encrypted_schedule = simplecrypt::encrypt(text.as_bytes(), key.as_bytes());
-
-    let mut file = unwrap_or_exit!(
-        File::create(path),
-        "Could not create {}",
-        path.to_string_lossy()
-    );
-
-    file.write_all(&encrypted_schedule)
-        .expect("Failed to write encrypted schedule to file");
+    template
+        .read_to_string(&mut buffer)
+        .context("Failed to load template")?;
+    Ok(buffer)
 }
 
 /// replace "sender", "receiver" and "partner" in the email template text
 fn get_mail_from_template(
-    wichtel: &Member,
-    partner: &Member,
+    wichtel: &Wichtel,
+    partner: &Wichtel,
     sender: &str,
     template: &str,
 ) -> String {
@@ -321,171 +178,36 @@ fn get_mail_from_template(
     text
 }
 
-/// request a input from stdin
-fn request_input(requested: &str) -> String {
-    loop {
-        print!("Enter {}: ", requested);
-        std::io::stdout().flush().unwrap();
-        let mut buffer = String::new();
-        if std::io::stdin().read_line(&mut buffer).is_err() {
-            continue;
-        }
-        if let Some('\n') = buffer.chars().next_back() {
-            buffer.pop();
-        }
-        if let Some('\r') = buffer.chars().next_back() {
-            buffer.pop();
-        }
-        break buffer;
+/// Load wichtel schedule from a file
+fn load_previous_schedule(
+    mut reader: impl Read,
+    key: Option<&str>,
+) -> anyhow::Result<Vec<Assignment>> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .context("Failed to read encrypted schedule file")?;
+
+    if let Some(key) = key {
+        bytes = simplecrypt::decrypt(&bytes, key.as_bytes())
+            .context("Failed to decrypt schedule file")?;
     }
+
+    let text =
+        String::from_utf8(bytes).context("Failed to read schedule file (not valid UTF-8)")?;
+    serde_json::from_str(&text).context("Failed to deserialize previous schedule file")
 }
 
-/// request a password from stdin
-fn request_password() -> String {
-    loop {
-        if let Ok(password) = rpassword::prompt_password("Enter password: ") {
-            break password;
-        }
-    }
-}
+/// Save wichtel schedule to a file
+fn save_wichtel_schedule(schedule: &Vec<Assignment>, path: &Path, key: &str) -> anyhow::Result<()> {
+    let text = serde_json::to_string(&schedule).context("Failed to serialize schedule")?;
+    let encrypted_schedule = simplecrypt::encrypt(text.as_bytes(), key.as_bytes());
 
-/// creates the configuration for the SMTP connection
-fn create_smtp_transporter(config: &Configuration) -> SmtpTransport {
-    let user_name = config
-        .user_name
-        .clone()
-        .unwrap_or_else(|| request_input("user name"));
-    let password = config
-        .password
-        .clone()
-        .unwrap_or_else(|| request_password());
+    let mut file =
+        File::create(path).context(format!("Could not create {}", path.to_string_lossy()))?;
 
-    let creds = Credentials::new(user_name, password);
-
-    let mut transport = match config.security {
-        Encryption::SslTls => SmtpTransport::relay(&config.server),
-        Encryption::StartTls => SmtpTransport::starttls_relay(&config.server),
-    }
-    .unwrap();
-
-    if let Some(port) = config.port {
-        transport = transport.port(port);
-    }
-
-    transport
-        .credentials(creds)
-        .timeout(Some(Duration::from_secs(10)))
-        .build()
-}
-
-/// Sends the mails to the members
-fn send_mails(
-    sender: &str,
-    subject: &str,
-    mails: Vec<(&Member, String)>,
-    config: &Configuration,
-    mut wait_time: f32,
-    retries: u16,
-) {
-    let mailer = create_smtp_transporter(config);
-
-    let sender_address = config
-        .email
-        .parse()
-        .expect("Failed to parse sender email address");
-    let sender_mailbox = Mailbox::new(Some(sender.to_string()), sender_address);
-
-    for (receiver, text) in mails {
-        if receiver.email.is_empty() {
-            eprintln!(
-                "Warning: {} {} is missing an email address - Skipped",
-                receiver.first_name, receiver.last_name
-            );
-            continue;
-        }
-
-        let mut full_name = receiver.first_name.clone();
-        full_name += " ";
-        full_name += &receiver.last_name;
-
-        let receiver_address = receiver.email.parse().expect(&format!(
-            "Failed to parse receiver email address: {}",
-            receiver.email
-        ));
-        let receiver_mailbox = Mailbox::new(Some(full_name.clone()), receiver_address);
-
-        let email = Message::builder()
-            .to(receiver_mailbox)
-            .from(sender_mailbox.clone())
-            .subject(subject)
-            .body(text)
-            .expect("Failed to create email");
-
-        for i in 0..=retries {
-            if i == 0 {
-                print!("Sending mail to {}... ", full_name);
-            } else {
-                print!("Retrying sending mail to {} ({})...", full_name, i);
-                wait_time += wait_time;
-            }
-
-            std::thread::sleep(std::time::Duration::from_secs_f32(wait_time));
-
-            match mailer.send(&email) {
-                Ok(_) => {
-                    println!("successfull!");
-                    break;
-                }
-                Err(err) => {
-                    println!("failed! ({})", err);
-                    continue;
-                }
-            }
-        }
-    }
-}
-
-fn main() {
-    env_logger::init();
-
-    let args = CmdLineArgs::from_args();
-    let config = load_config(&args.config);
-    let participants = load_members(&args.participants);
-    let template = load_template(&args.template);
-    let seed = args.seed.unwrap_or_else(|| rand::thread_rng().gen());
-
-    let key = args.key.map(|key| key.to_string());
-    let previous_schedule = args
-        .previous
-        .map(|path| load_previous_schedule(&path, key.as_deref()));
-
-    let mut wichtel_schedule =
-        calculate_wichtel_schedule(&participants.members, seed, previous_schedule.as_ref());
-
-    if let Some(ref filter) = args.filter {
-        filter_wichtel_schedule(&mut wichtel_schedule, filter);
-    }
-
-    if let Some(output) = args.output.as_deref() {
-        save_wichtel_schedule(&wichtel_schedule, output, &seed.to_string());
-    }
-
-    let mut mails = Vec::new();
-    for (wichtel, partner) in wichtel_schedule {
-        let mail = get_mail_from_template(wichtel, partner, &args.name, &template);
-        mails.push((wichtel, mail));
-    }
-
-    if !args.test {
-        send_mails(
-            &args.name,
-            &args.subject,
-            mails,
-            &config,
-            args.wait,
-            args.retries,
-        );
-    }
+    file.write_all(&encrypted_schedule)
+        .context("Failed to write encrypted schedule to file")
 }
 
 #[test]
@@ -501,32 +223,37 @@ fn test_schedule_calculation() {
         { "firstName": "h", "lastName": "H", "family": "4", "email": "" },
         { "firstName": "i", "lastName": "I", "family": "4", "email": "" },
         { "firstName": "j", "lastName": "J", "family": "4", "email": "" }
-    ] }"#;
-    let participants: Members = serde_json::from_str(participants).unwrap();
+    ]}"#;
+    let participants: Vec<Wichtel> = load_members(participants.as_bytes()).unwrap();
     let mut seed = rand::thread_rng().gen();
     let path = Path::new("test_schedule_calculation.dat");
 
-    let schedule = calculate_wichtel_schedule(&participants.members, seed, None);
-    save_wichtel_schedule(&schedule, path, &seed.to_string());
+    let schedule =
+        crate::wichtel::calculate_wichtel_schedule(participants.as_slice(), seed, None).unwrap();
+    save_wichtel_schedule(&schedule, path, &seed.to_string()).unwrap();
 
     for _ in 0..20 {
-        let prev_schedule = load_previous_schedule(path, Some(&seed.to_string()));
+        let file = File::open(path).unwrap();
+        let prev_schedule = load_previous_schedule(file, Some(&seed.to_string())).unwrap();
 
         seed = rand::thread_rng().gen();
 
         let schedule =
-            calculate_wichtel_schedule(&participants.members, seed, Some(&prev_schedule));
+            crate::wichtel::calculate_wichtel_schedule(&participants, seed, Some(&prev_schedule))
+                .unwrap();
 
-        for (wichtel, partner) in &schedule {
-            if prev_schedule.contains(&((*wichtel).clone(), (*partner).clone())) {
+        for assignment in &schedule {
+            if prev_schedule.contains(assignment) {
                 panic!("Invalid schedule");
             }
-            if wichtel == partner || wichtel.family == partner.family {
+            if assignment.wichtel == assignment.partner
+                || assignment.wichtel.family == assignment.partner.family
+            {
                 panic!("Invalid schedule");
             }
         }
 
-        save_wichtel_schedule(&schedule, path, &seed.to_string());
+        save_wichtel_schedule(&schedule, path, &seed.to_string()).unwrap();
     }
 
     std::fs::remove_file(path).unwrap();
