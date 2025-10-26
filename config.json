@@ -1,9 +1,15 @@
 {
-    "name": "sender name",
-    "email": "sender mail address",
-    "server": "server domain",
-    "port": 587,
-    "username": "user name",
-    "password": "password",
-    "security": "SSL/TLS or STARTTLS"
+    "email": "",
+    "server": "",
+    "port": 0,
+    "username": "",
+    "security": "SSL/TLS or STARTTLS",
+    "authentication": {
+        "OAuth2": {
+            "device_code_endpoint": "",
+            "token_endpoint": "",
+            "client_id": "",
+            "scope": ""
+        }
+    }
 }
